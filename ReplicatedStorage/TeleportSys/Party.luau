@@ -6,7 +6,9 @@ local SocialService = game:GetService("SocialService")
 local Config = require(script.Parent.Config)
 local Signal = require(script.Parent.Signal)
 
-local Party = {}
+local Party = {
+	invited = Signal.new() :: Signal.Signal<Player, any>,
+}
 Party.__index = Party
 
 type Fields = {
@@ -14,6 +16,7 @@ type Fields = {
 	maxSize: number,
 	changed: Signal.Signal<{ Player }>,
 	_members: { Player },
+	_inviteEndsAtByUserId: { [number]: number },
 }
 
 export type Party = typeof(setmetatable({} :: Fields, Party))
@@ -21,7 +24,9 @@ export type Party = typeof(setmetatable({} :: Fields, Party))
 local partyByPlayer: { [Player]: Party } = {}
 
 function Party.new(leader: Player, maxSize: number?): (Party?, string?)
-	if partyByPlayer[leader] then
+	if not leader.Parent then
+		return nil, "player left"
+	elseif partyByPlayer[leader] then
 		return nil, "already in a party"
 	end
 
@@ -30,6 +35,7 @@ function Party.new(leader: Player, maxSize: number?): (Party?, string?)
 		maxSize = maxSize or Config.defaultMaxPartySize,
 		changed = Signal.new() :: Signal.Signal<{ Player }>,
 		_members = { leader },
+		_inviteEndsAtByUserId = {},
 	} :: Fields, Party)
 	partyByPlayer[leader] = self
 	return self, nil
@@ -70,16 +76,49 @@ end
 function Party.add(self: Party, player: Player): (boolean, string?)
 	if #self._members == 0 then
 		return false, "party is disbanded"
+	elseif not player.Parent then
+		return false, "player left"
 	elseif partyByPlayer[player] then
 		return false, "already in a party"
 	elseif #self._members >= self.maxSize then
 		return false, "party is full"
 	end
 
+	self._inviteEndsAtByUserId[player.UserId] = nil
 	table.insert(self._members, player)
 	partyByPlayer[player] = self
 	self.changed:Fire(self:getPlayers())
 	return true, nil
+end
+
+function Party.invite(self: Party, player: Player): (boolean, string?)
+	if #self._members == 0 then
+		return false, "party is disbanded"
+	elseif not player.Parent then
+		return false, "player left"
+	elseif partyByPlayer[player] then
+		return false, "already in a party"
+	elseif self:_isInvited(player) then
+		return false, "already invited"
+	end
+	self._inviteEndsAtByUserId[player.UserId] = os.clock() + Config.partyInviteLifetime
+	Party.invited:Fire(player, self)
+	return true, nil
+end
+
+function Party.acceptInvite(self: Party, player: Player): (boolean, string?)
+	if not self:_isInvited(player) then
+		return false, "no invite"
+	end
+	return self:add(player)
+end
+
+function Party.declineInvite(self: Party, player: Player)
+	self._inviteEndsAtByUserId[player.UserId] = nil
+end
+
+function Party._isInvited(self: Party, player: Player): boolean
+	return (self._inviteEndsAtByUserId[player.UserId] or 0) > os.clock()
 end
 
 function Party.remove(self: Party, player: Player): boolean

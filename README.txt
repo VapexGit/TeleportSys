@@ -8,6 +8,8 @@ One module, server only, no other packages needed.
 - Parties, including parties made in the Roblox app
 - Queues shared by all your servers
 - Teams, skill matching and refilling matches when players leave
+- Rejoining a match after a disconnect
+- Matches without a queue, for lobby pads and private games
 - Match servers know who should be there, so nobody can fake their way in
 
 
@@ -19,13 +21,15 @@ CONTENTS
  3. Teleports
  4. Parties
  5. Queues
- 6. Match servers
- 7. How players are matched
- 8. Config
- 9. Limits
-10. Testing
-11. Changing the code
-12. License
+ 6. Matches without a queue
+ 7. Rejoining
+ 8. Match servers
+ 9. How players are matched
+10. Config
+11. Limits
+12. Testing
+13. Changing the code
+14. License
 
 
 1. INSTALL
@@ -106,7 +110,8 @@ TeleportSys.teleportFailed
     :Connect(function(player, reason) end)
 
     A teleport can start and still fail a moment later. When that happens it
-    is tried again for you. This fires only when every retry failed.
+    is tried again for you. This fires only when every retry failed, or when
+    nothing happened for 60 seconds.
 
 Example, send friends to their own new server:
 
@@ -137,6 +142,9 @@ party:remove(player)               -> boolean
 party:setLeader(player)            -> boolean
 party:getPlayers()                 -> { Player }
 party:disband()
+party:invite(player)               -> (boolean, string?)
+party:acceptInvite(player)         -> (boolean, string?)
+party:declineInvite(player)
 party.changed
     :Connect(function(players) end)
     Fires when someone joins or leaves. The list is empty after a disband.
@@ -144,7 +152,10 @@ party.changed
 If a player leaves the game they are removed. If they were the leader, the
 player who joined the party next takes over.
 
-Invites are up to you. Call party:add when an invite is accepted.
+TeleportSys.partyInvited
+    :Connect(function(player, party) end)
+    Fires for each invite, so you can show it on the player's screen. Invites
+    end after 30 seconds. Use party:add to skip the invite.
 
 
 5. QUEUES
@@ -165,6 +176,9 @@ TeleportSys.createQueue(name, settings) -> Queue
       getRating     function? (player) -> number, turns on skill matching
       ratingRange   number?   biggest skill gap at first, 100
       ratingGrowth  number?   how much the gap grows each second, 10
+      rejoinTime    number?   seconds a player can come back after leaving, 0
+      getMatchData  function? (userIds) -> any, runs once per match. Use it to
+                              pick a map or mode. Must not yield.
 
 queue:join(playerOrParty) -> (boolean, string?)
     Returns false and a reason if they cannot join. Reasons include
@@ -177,6 +191,13 @@ queue:leave(playerOrParty) -> boolean
 
 queue:getStatus(player) -> "idle" | "waiting" | "matched"
 
+queue:getWaitTime(player) -> number?
+    Seconds this player has waited, or nil if they are not in this queue.
+
+queue:getStats() -> { playersWaiting, averageWaitTime? }
+    Counts players in every server and updates every few seconds.
+    averageWaitTime is nil until a match has been made.
+
 queue.statusChanged
     :Connect(function(player, status) end)
 
@@ -188,7 +209,44 @@ queue:destroy()
     Takes everyone out and closes the queue in this server.
 
 
-6. MATCH SERVERS
+6. MATCHES WITHOUT A QUEUE
+--------------------------
+
+TeleportSys.startMatch(teams, settings) -> (boolean, string?)
+
+    For lobby pads and private games. Yields. teams is a list of teams, and
+    each team is a list of players. 50 players at most.
+
+    settings:
+      placeId       number    where the match is played
+      rejoinTime    number?   seconds a player can come back after leaving, 0
+      matchData     any?      anything the match server needs, like a map name
+
+Example:
+
+    TeleportSys.startMatch({ { playerA, playerB }, { playerC, playerD } }, {
+        placeId = 123456789,
+        matchData = { map = "Castle" },
+    })
+
+getMatch works for these matches too. They cannot use setRefill.
+
+
+7. REJOINING
+------------
+
+Give the match a rejoinTime above 0. A player who leaves or disconnects can
+then come back within that time, until the match closes or its server shuts
+down.
+
+TeleportSys.canRejoin(player) -> boolean
+    Yields. Call it when a player joins the lobby, to offer a rejoin button.
+
+TeleportSys.rejoin(player) -> (boolean, string?)
+    Yields. Sends the player back to their match and team.
+
+
+8. MATCH SERVERS
 ----------------
 
 TeleportSys.getMatch(player) -> Match?
@@ -197,17 +255,25 @@ TeleportSys.getMatch(player) -> Match?
     lobbies and for players who were not picked.
 
 match.matchId                      id of the match and its server
-match.queueName                    the queue it came from
+match.queueName                    the queue it came from, "" without a queue
+match.matchData                    what getMatchData or startMatch gave
 match:getTeam(player)              -> number?
 match:getRoster()                  -> { [userId]: team }
     Everyone who should be here, even if they are still loading.
+match:waitForPlayers(seconds?)     -> (boolean, { number })
+    Yields until everyone is here, 30 seconds at most by default. Returns
+    true, or false and the user ids still missing. Someone can always leave at
+    the last moment, so start the match anyway when it returns false.
 match:setRefill(isOpen)
     When true, players who leave lose their slot, and waiting players are sent
-    in to replace them. Players who never arrive lose their slot after 60
-    seconds. Set it to false when the match is nearly over.
+    in to replace them. With a rejoinTime, the slot is kept that long first.
+    Players who never arrive lose their slot after 60 seconds. Set it to false
+    when the match is nearly over.
+match:close()
+    Call this when the match is over. Nobody can be sent here or rejoin.
 
 
-7. HOW PLAYERS ARE MATCHED
+9. HOW PLAYERS ARE MATCHED
 --------------------------
 
 - Running matches that want more players are filled first.
@@ -221,8 +287,8 @@ match:setRefill(isOpen)
 - Before a match starts, teams are made as even as possible in size and rating.
 
 
-8. CONFIG
----------
+10. CONFIG
+----------
 
 All limits and timings are in the Config child module. The ones you are most
 likely to change:
@@ -236,11 +302,11 @@ likely to change:
   arrivalTimeout             60   seconds before a missing player loses a slot
 
 
-9. LIMITS
----------
+11. LIMITS
+----------
 
 - 50 players per teleport and per match. This is a Roblox limit.
-- Each lobby server saves up to 200 waiting players or parties per queue. Any
+- Each lobby server saves up to 150 waiting players or parties per queue. Any
   more wait for their turn.
 - Each queue is stored on its own. For very busy games, split players over a
   few queues, for example one per region.
@@ -250,7 +316,7 @@ likely to change:
   matches uses its own settings.
 
 
-10. TESTING
+12. TESTING
 -----------
 
 Start a playtest in a published place, then run this on the server:
@@ -264,7 +330,7 @@ Teleports between your places also work in a Studio playtest. The place you
 arrive in is the last saved version, not your unsaved changes.
 
 
-11. CHANGING THE CODE
+13. CHANGING THE CODE
 ---------------------
 
 Every child module does one job:
@@ -276,7 +342,8 @@ Every child module does one job:
   Queue           joining, leaving and sending matched players
   Matchmaker      one server uses this to build matches for a queue
   MatchBuilder    picks players and teams, no Roblox calls, easy to test
-  Match           the match server side, teams and refills
+  Match           the match server side, teams, refills and closing
+  DirectMatch     starting without a queue, and rejoining
   TicketStore     saves waiting players in MemoryStoreService
   MatchStore      saves matches in MemoryStoreService
   QueueMessenger  tells other servers right away when something happens
@@ -287,7 +354,7 @@ To pick matches your own way, change planMatches in MatchBuilder. To store
 players somewhere else, change TicketStore and MatchStore.
 
 
-12. LICENSE
+14. LICENSE
 -----------
 
 MIT. See the LICENSE file.

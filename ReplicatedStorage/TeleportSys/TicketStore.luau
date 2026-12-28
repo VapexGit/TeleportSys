@@ -60,6 +60,29 @@ function TicketStore.saveThisServer(self: TicketStore, tickets: TicketList): Tic
 	return if ok then savedList else nil
 end
 
+-- a player who switched servers can still have an old ticket so drop that one
+local function keepNewestTickets(tickets: TicketList): TicketList
+	table.sort(tickets, function(ticketA, ticketB)
+		return ticketA.joinedAt > ticketB.joinedAt
+	end)
+	local isUserSeen: { [number]: boolean } = {}
+	local newestTickets: TicketList = {}
+	for _, ticket in tickets do
+		local isDuplicate = false
+		for _, userId in ticket.userIds do
+			isDuplicate = isDuplicate or isUserSeen[userId] == true
+			isUserSeen[userId] = true
+		end
+		if not isDuplicate then
+			table.insert(newestTickets, ticket)
+		end
+	end
+	table.sort(newestTickets, function(ticketA, ticketB)
+		return ticketA.joinedAt < ticketB.joinedAt
+	end)
+	return newestTickets
+end
+
 -- servers with the longest waiting players come first
 function TicketStore.readUnclaimed(self: TicketStore): (TicketList, number)
 	local unclaimedTickets: TicketList = {}
@@ -89,10 +112,7 @@ function TicketStore.readUnclaimed(self: TicketStore): (TicketList, number)
 		end
 	end
 
-	table.sort(unclaimedTickets, function(ticketA, ticketB)
-		return ticketA.joinedAt < ticketB.joinedAt
-	end)
-	return unclaimedTickets, listCount
+	return keepNewestTickets(unclaimedTickets), listCount
 end
 
 -- only one match can hold a ticket and the ids that worked are returned

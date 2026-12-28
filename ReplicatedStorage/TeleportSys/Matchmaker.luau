@@ -10,7 +10,12 @@ local MatchStore = require(script.Parent.MatchStore)
 local TicketStore = require(script.Parent.TicketStore)
 local Types = require(script.Parent.Types)
 
-type OnMatchReady = (matchId: string, userIds: { number }) -> ()
+type OnMatchReady = (matchId: string, userIds: { number }, waitTime: number) -> ()
+
+export type BuildResult = {
+	ticketListCount: number,
+	playersStillWaiting: number,
+}
 
 -- players picked for a match who still have to be claimed
 type Proposal = {
@@ -78,22 +83,37 @@ function Matchmaker.releaseBuilderLock(queueName: string)
 	end)
 end
 
-local function proposeMatch(queueName: string, plan: MatchBuilder.MatchPlan, rules: Types.MatchRules): Proposal
+local function proposeMatch(settings: Types.MatchmakingSettings, plan: MatchBuilder.MatchPlan): Proposal
 	local now = os.time()
 	local roster: { [string]: Types.RosterEntry } = {}
+	local userIds: { number } = {}
 	local ratingSum = 0
 	for _, ticket in plan.tickets do
 		ratingSum += ticket.rating * #ticket.userIds
 		for _, userId in ticket.userIds do
 			roster[tostring(userId)] = { team = plan.teamByTicket[ticket], addedAt = now }
+			table.insert(userIds, userId)
 		end
+	end
+
+	local matchData: any = nil
+	local getMatchData = settings.getMatchData
+	if getMatchData then
+		local ok, result = AsyncUtil.tryCall("getMatchData", function()
+			return getMatchData(userIds)
+		end)
+		matchData = if ok then result else nil
 	end
 
 	local record: Types.MatchRecord = {
 		matchId = HttpService:GenerateGUID(false),
-		queueName = queueName,
-		teamCount = rules.teamCount,
-		teamSize = rules.teamSize,
+		queueName = settings.queueName,
+		placeId = settings.placeId,
+		createdAt = now,
+		rejoinTime = settings.rejoinTime,
+		matchData = matchData,
+		teamCount = settings.rules.teamCount,
+		teamSize = settings.rules.teamSize,
 		averageRating = ratingSum / plan.playerCount,
 		isRefillOpen = false,
 		roster = roster,
@@ -153,7 +173,7 @@ local function startProposals(
 	ticketStore: TicketStore.TicketStore,
 	proposals: { Proposal },
 	onMatchReady: OnMatchReady
-)
+): number
 	local startedAt = os.clock()
 	local claimedByServer: { [string]: { [string]: boolean } } = {}
 	local serverIds, ticketsByServer = groupByServer(proposals)
@@ -163,17 +183,21 @@ local function startProposals(
 	-- too slow means other servers may be about to take their tickets back
 	local isInTime = os.clock() - startedAt < Config.ticketClaimTimeout / 2
 
+	local startedPlayerCount = 0
 	local failedProposals: { Proposal } = {}
 	AsyncUtil.forEachAtOnce(proposals, function(proposal)
 		local canStart = isInTime
 		local userIds: { number } = {}
+		local oldestJoinedAt = math.huge
 		for _, ticket in proposal.tickets do
+			oldestJoinedAt = math.min(oldestJoinedAt, ticket.joinedAt)
 			local claimedTickets = claimedByServer[ticket.serverId :: string]
 			canStart = canStart and claimedTickets ~= nil and claimedTickets[ticket.ticketId] == true
 			table.move(ticket.userIds, 1, #ticket.userIds, #userIds + 1, userIds)
 		end
 		if canStart and proposal.save() then
-			onMatchReady(proposal.matchId, userIds)
+			startedPlayerCount += #userIds
+			onMatchReady(proposal.matchId, userIds, math.max(os.time() - oldestJoinedAt, 0))
 		else
 			table.insert(failedProposals, proposal)
 		end
@@ -183,40 +207,47 @@ local function startProposals(
 	AsyncUtil.forEachAtOnce(failedServerIds, function(serverId)
 		ticketStore:release(serverId, failedTicketsByServer[serverId])
 	end)
+	return startedPlayerCount
 end
 
--- returns how many ticket lists were read so the queue can pace itself
 function Matchmaker.buildMatches(
-	queueName: string,
+	settings: Types.MatchmakingSettings,
 	ticketStore: TicketStore.TicketStore,
-	rules: Types.MatchRules,
 	onMatchReady: OnMatchReady
-): number
+): BuildResult
 	local tickets: { Types.Ticket } = {}
 	local openMatches: { Types.OpenMatch } = {}
-	local listCount = 0
+	local ticketListCount = 0
 	AsyncUtil.runAtOnce({
 		function()
-			tickets, listCount = ticketStore:readUnclaimed()
+			tickets, ticketListCount = ticketStore:readUnclaimed()
 		end,
 		function()
-			openMatches = MatchStore.readOpenMatches(queueName)
+			openMatches = MatchStore.readOpenMatches(settings.queueName)
 		end,
 	})
 
 	local now = os.time()
-	local refillPlans, leftoverTickets = MatchBuilder.planRefills(tickets, openMatches, rules, now)
-	local matchPlans = MatchBuilder.planMatches(leftoverTickets, rules, now)
+	local refillPlans, leftoverTickets = MatchBuilder.planRefills(tickets, openMatches, settings.rules, now)
+	local matchPlans = MatchBuilder.planMatches(leftoverTickets, settings.rules, now)
 
 	local proposals: { Proposal } = {}
 	for _, refillPlan in refillPlans do
 		table.insert(proposals, proposeRefill(refillPlan))
 	end
 	for _, matchPlan in matchPlans do
-		table.insert(proposals, proposeMatch(queueName, matchPlan, rules))
+		table.insert(proposals, proposeMatch(settings, matchPlan))
 	end
-	startProposals(ticketStore, proposals, onMatchReady)
-	return listCount
+	local startedPlayerCount = startProposals(ticketStore, proposals, onMatchReady)
+
+	local playerCount = 0
+	for _, ticket in tickets do
+		playerCount += #ticket.userIds
+	end
+	return {
+		ticketListCount = ticketListCount,
+		playersStillWaiting = playerCount - startedPlayerCount,
+	}
 end
 
 return Matchmaker

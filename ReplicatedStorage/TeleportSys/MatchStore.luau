@@ -10,6 +10,7 @@ type MatchRecord = Types.MatchRecord
 type OpenMatch = Types.OpenMatch
 
 local recordMap = MemoryStoreService:GetHashMap("TeleportSys_Matches")
+local rejoinMap = MemoryStoreService:GetHashMap("TeleportSys_Rejoins")
 
 local MatchStore = {}
 
@@ -43,6 +44,25 @@ function MatchStore.updateRecord(
 		return nil
 	end)
 	return if ok then savedRecord else nil
+end
+
+function MatchStore.removeRecord(matchId: string)
+	AsyncUtil.tryCall("Removing a match", function()
+		recordMap:RemoveAsync(matchId)
+		return nil
+	end)
+end
+
+function MatchStore.saveRejoinTicket(userId: number, rejoinTicket: Types.RejoinTicket, lifetime: number)
+	AsyncUtil.tryCall("Saving a rejoin", function()
+		return rejoinMap:SetAsync(tostring(userId), rejoinTicket, lifetime)
+	end)
+end
+
+function MatchStore.getRejoinTicket(userId: number): (boolean, Types.RejoinTicket?)
+	return AsyncUtil.tryCall("Reading a rejoin", function()
+		return rejoinMap:GetAsync(tostring(userId))
+	end)
 end
 
 function MatchStore.saveOpenMatch(queueName: string, openMatch: OpenMatch)

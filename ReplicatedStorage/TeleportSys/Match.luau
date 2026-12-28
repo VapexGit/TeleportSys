@@ -3,6 +3,7 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
+local AsyncUtil = require(script.Parent.AsyncUtil)
 local Config = require(script.Parent.Config)
 local MatchBuilder = require(script.Parent.MatchBuilder)
 local MatchStore = require(script.Parent.MatchStore)
@@ -14,8 +15,10 @@ Match.__index = Match
 type Fields = {
 	matchId: string,
 	queueName: string,
+	matchData: any?,
 	_record: Types.MatchRecord,
 	_isRefillOpen: boolean,
+	_isClosed: boolean,
 	-- goes up on every setRefill call so old loops stop
 	_refillLoopNumber: number,
 	_lastSeenByUserId: { [string]: number },
@@ -51,20 +54,20 @@ local function newMatch(record: Types.MatchRecord): Match
 	local self = setmetatable({
 		matchId = record.matchId,
 		queueName = record.queueName,
+		matchData = record.matchData,
 		_record = record,
 		_isRefillOpen = false,
+		_isClosed = false,
 		_refillLoopNumber = 0,
 		_lastSeenByUserId = {},
 	} :: Fields, Match)
 
-	-- stops new players being sent to a server that is closing
 	game:BindToClose(function()
-		if self._isRefillOpen then
-			self._isRefillOpen = false
-			self._refillLoopNumber += 1
-			self:_syncRefill()
-		end
+		self:_onServerClosing()
 	end)
+	if record.rejoinTime > 0 then
+		self:_startRejoinSupport()
+	end
 	return self
 end
 
@@ -101,8 +104,93 @@ function Match.getRoster(self: Match): { [number]: number }
 	return teamByUserId
 end
 
+-- waits for everyone on the roster and returns the user ids still missing
+function Match.waitForPlayers(self: Match, seconds: number?): (boolean, { number })
+	local deadline = os.clock() + (seconds or Config.defaultWaitForPlayersTime)
+	while true do
+		local missingUserIds: { number } = {}
+		for userId in self:getRoster() do
+			if not Players:GetPlayerByUserId(userId) then
+				table.insert(missingUserIds, userId)
+			end
+		end
+		if #missingUserIds == 0 or os.clock() >= deadline then
+			return #missingUserIds == 0, missingUserIds
+		end
+		task.wait(0.25)
+	end
+end
+
+-- call this when the match is over so nobody new or old is sent here
+function Match.close(self: Match)
+	if self._isClosed then
+		return
+	end
+	self._isClosed = true
+	self._isRefillOpen = false
+	self._refillLoopNumber += 1
+	task.spawn(self._removeFromStore, self)
+end
+
+function Match._removeFromStore(self: Match)
+	AsyncUtil.runAtOnce({
+		function()
+			MatchStore.removeRecord(self.matchId)
+		end,
+		function()
+			if self.queueName ~= "" then
+				MatchStore.removeOpenMatch(self.queueName, self.matchId)
+			end
+		end,
+	})
+end
+
+function Match._onServerClosing(self: Match)
+	if self._isClosed then
+		return
+	end
+	-- early on the other players may still be on their way here
+	local isTooNew = os.time() - self._record.createdAt < Config.arrivalTimeout
+	if not isTooNew then
+		self._isClosed = true
+		self._refillLoopNumber += 1
+		self:_removeFromStore()
+	elseif self._isRefillOpen then
+		self._isRefillOpen = false
+		self._refillLoopNumber += 1
+		self:_syncRefill()
+	end
+end
+
+function Match._startRejoinSupport(self: Match)
+	Players.PlayerRemoving:Connect(function(player)
+		self:_saveRejoinTicket(player)
+	end)
+	task.spawn(function()
+		while true do
+			task.wait(Config.matchKeepAliveInterval)
+			if self._isClosed then
+				return
+			elseif not self._isRefillOpen then
+				self:_syncRefill()
+			end
+		end
+	end)
+end
+
+function Match._saveRejoinTicket(self: Match, player: Player)
+	if self._isClosed or not self:getTeam(player) then
+		return
+	end
+	MatchStore.saveRejoinTicket(player.UserId, {
+		matchId = self.matchId,
+		placeId = self._record.placeId,
+	}, self._record.rejoinTime)
+end
+
 function Match.setRefill(self: Match, isOpen: boolean)
-	if self._isRefillOpen == isOpen then
+	assert(self.queueName ~= "", "only matches from a queue can be refilled")
+	if self._isClosed or self._isRefillOpen == isOpen then
 		return
 	end
 	self._isRefillOpen = isOpen
@@ -138,8 +226,10 @@ function Match._syncRefill(self: Match)
 			return record
 		end
 		for userId, rosterEntry in table.clone(record.roster) do
-			local hasLeft = (self._lastSeenByUserId[userId] or 0) >= rosterEntry.addedAt
-			local neverArrived = now - rosterEntry.addedAt > Config.arrivalTimeout
+			local lastSeen = self._lastSeenByUserId[userId] or 0
+			local hasArrived = lastSeen >= rosterEntry.addedAt
+			local hasLeft = hasArrived and now - lastSeen >= record.rejoinTime
+			local neverArrived = not hasArrived and now - rosterEntry.addedAt > Config.arrivalTimeout
 			if not isPresent[userId] and (hasLeft or neverArrived) then
 				record.roster[userId] = nil
 			end
@@ -150,8 +240,12 @@ function Match._syncRefill(self: Match)
 		return
 	end
 	self._record = savedRecord
+	if self._isClosed then
+		self:_removeFromStore()
+		return
+	end
 	-- refill was switched while saving so the newer call handles it
-	if self._isRefillOpen ~= isOpen then
+	if self._isRefillOpen ~= isOpen or self.queueName == "" then
 		return
 	end
 

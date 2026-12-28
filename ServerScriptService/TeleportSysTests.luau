@@ -53,7 +53,8 @@ local function fakeServer(): any
 		modules[child.Name] = (require :: any)(child)
 	end
 	local matchIdByPlayer: { [any]: string } = {}
-	modules.Teleporter.teleport = function(players, _, options)
+	modules.Teleporter.teleport = function(playerOrPlayers: any, _, options)
+		local players: { any } = if playerOrPlayers.UserId then { playerOrPlayers } else playerOrPlayers
 		for _, player in players do
 			matchIdByPlayer[player] = options.reservedServerId
 		end
@@ -320,6 +321,195 @@ function Tests.bigQueueIsPlannedFast()
 	local elapsed = os.clock() - startedAt
 	assert(#plans > 150, `only made {#plans} matches`)
 	assert(elapsed < 0.1, `took {elapsed} seconds`)
+end
+
+-- records every teleport call and leaves the rest of the module real
+local function fakeTeleporter(): (any, { { any } })
+	local moduleClone = originalModule:Clone()
+	moduleClone.Parent = ReplicatedStorage
+	local Teleporter = (require :: any)(moduleClone.Teleporter)
+	local teleportCalls: { { any } } = {}
+	Teleporter._teleportAsync = function(_, players)
+		table.insert(teleportCalls, players)
+	end
+	return Teleporter, teleportCalls
+end
+
+function Tests.failedGroupRetriesInOneCall()
+	local Teleporter, teleportCalls = fakeTeleporter()
+	local players = { fakePlayer(), fakePlayer(), fakePlayer() }
+	assert(Teleporter.teleport(players, PLACE_ID))
+	local retryOptions = Instance.new("TeleportOptions")
+	for _, player in players do
+		Teleporter._onTeleportInitFailed(player, Enum.TeleportResult.Failure, "", PLACE_ID, retryOptions)
+	end
+	task.wait(1.5)
+	assert(#teleportCalls == 2, `made {#teleportCalls} teleport calls instead of 2`)
+	assert(#teleportCalls[2] == 3, "the retry left someone out")
+end
+
+function Tests.teleportFailureIsReportedOnce()
+	local Teleporter = fakeTeleporter()
+	local player = fakePlayer()
+	local failureReasons = {}
+	Teleporter.failed:Connect(function(_, failureReason)
+		table.insert(failureReasons, failureReason)
+	end)
+	assert(Teleporter.teleport({ player }, PLACE_ID))
+	local retryOptions = Instance.new("TeleportOptions")
+	for _ = 1, 2 do
+		Teleporter._onTeleportInitFailed(player, Enum.TeleportResult.Unauthorized, "", PLACE_ID, retryOptions)
+	end
+	assert(#failureReasons == 1 and failureReasons[1] == "Unauthorized", "failure was not reported once")
+end
+
+function Tests.partyInvites()
+	local server = fakeServer()
+	local leader, guest, stranger = fakePlayer(), fakePlayer(), fakePlayer()
+	local party = server.api.createParty(leader)
+	local invitedPlayer = nil
+	server.api.partyInvited:Connect(function(player)
+		invitedPlayer = player
+	end)
+	assert(party:invite(guest) and invitedPlayer == guest, "invite did not fire")
+	assert(not party:invite(guest), "invited twice")
+	assert(not party:acceptInvite(stranger), "joined without an invite")
+	assert(party:acceptInvite(guest) and #party:getPlayers() == 2, "could not accept")
+	assert(party:invite(stranger))
+	party:declineInvite(stranger)
+	assert(not party:acceptInvite(stranger), "joined after declining")
+	server.stop()
+end
+
+function Tests.badRatingIsRejected()
+	local server = fakeServer()
+	local settings = newQueueSettings(2)
+	settings.getRating = function()
+		return 0 / 0
+	end
+	local queue = server.api.createQueue(`Test_{HttpService:GenerateGUID(false)}`, settings)
+	local player = fakePlayer()
+	local ok = queue:join(server.api.createParty(player))
+	assert(not ok and queue:getStatus(player) == "idle", "a NaN rating got in")
+	queue:destroy()
+	server.stop()
+end
+
+function Tests.playerQueuedOnTwoServersCountsOnce()
+	local lobbyA, lobbyB = fakeServer(), fakeServer()
+	local storeName = `Test_{HttpService:GenerateGUID(false)}`
+	local storeA, storeB = lobbyA.TicketStore.new(storeName), lobbyB.TicketStore.new(storeName)
+	storeA:saveThisServer({ { ticketId = "old", userIds = { 1 }, rating = 0, joinedAt = 100 } })
+	storeB:saveThisServer({ { ticketId = "new", userIds = { 1 }, rating = 0, joinedAt = 200 } })
+	local tickets = storeA:readUnclaimed()
+	storeA:saveThisServer({})
+	storeB:saveThisServer({})
+	lobbyA.stop()
+	lobbyB.stop()
+	assert(#tickets == 1 and tickets[1].ticketId == "new", "the old ticket was kept")
+end
+
+function Tests.reopenedQueueKeepsItsPlayers()
+	local server = fakeServer()
+	local name = `Test_{HttpService:GenerateGUID(false)}`
+	server.api.createQueue(name, newQueueSettings(2)):destroy()
+	local queue = server.api.createQueue(name, newQueueSettings(2))
+	joinSolo(server, queue)
+	task.wait(3)
+	assert(#queue._ticketStore:readUnclaimed() == 1, "the old queue wiped the new one")
+	queue:destroy()
+	assert(waitUntil(function()
+		return queue._isCleanedUp
+	end, 10), "queue never cleaned up")
+	assert(#queue._ticketStore:readUnclaimed() == 0, "destroy left tickets behind")
+	server.stop()
+end
+
+function Tests.statsAndMatchDataReachOtherServers()
+	local lobbyA, lobbyB, arena = fakeServer(), fakeServer(), fakeServer()
+	local name = `Test_{HttpService:GenerateGUID(false)}`
+	local settings = newQueueSettings(2)
+	settings.getMatchData = function(userIds)
+		return { map = "Castle", playerCount = #userIds }
+	end
+	local queueA, queueB = lobbyA.api.createQueue(name, settings), lobbyB.api.createQueue(name, settings)
+	local playerA = joinSolo(lobbyA, queueA)
+	assert(waitUntil(function()
+		return queueB:getStats().playersWaiting == 1
+	end, 20), "stats never arrived")
+	assert(queueA:getWaitTime(playerA) >= 0 and queueB:getWaitTime(playerA) == nil)
+
+	local playerB = joinSolo(lobbyB, queueB)
+	assert(waitUntil(function()
+		return lobbyA.matchIdByPlayer[playerA] ~= nil and lobbyB.matchIdByPlayer[playerB] ~= nil
+	end, MATCH_TIMEOUT), "no match was made")
+	arena.Match._findMatchId = function()
+		return lobbyA.matchIdByPlayer[playerA]
+	end
+	local match = arena.api.getMatch(playerA)
+	assert(match.matchData.map == "Castle" and match.matchData.playerCount == 2, "match data was lost")
+	queueA:destroy()
+	queueB:destroy()
+	task.wait(1)
+	lobbyA.stop()
+	lobbyB.stop()
+	arena.stop()
+end
+
+function Tests.directMatchThenRejoinThenClose()
+	local lobby, arena = fakeServer(), fakeServer()
+	local playerA, playerB = fakePlayer(), fakePlayer()
+	assert(not lobby.api.startMatch({ { playerA }, { playerA } }, { placeId = PLACE_ID }), "same player twice")
+	assert(lobby.api.startMatch({ { playerA }, { playerB } }, {
+		placeId = PLACE_ID,
+		rejoinTime = 60,
+		matchData = "Castle",
+	}))
+	local matchId = lobby.matchIdByPlayer[playerA]
+	arena.Match._findMatchId = function()
+		return matchId
+	end
+	local match = arena.api.getMatch(playerB)
+	assert(match:getTeam(playerB) == 2 and match.matchData == "Castle", "wrong team or data")
+	local isEveryoneHere, missingUserIds = match:waitForPlayers(0)
+	assert(not isEveryoneHere and #missingUserIds == 2, "missing players were not listed")
+
+	assert(not lobby.api.canRejoin(playerA), "could rejoin without leaving")
+	match:_saveRejoinTicket(playerA)
+	lobby.matchIdByPlayer[playerA] = nil
+	assert(lobby.api.canRejoin(playerA) and lobby.api.rejoin(playerA), "could not rejoin")
+	assert(lobby.matchIdByPlayer[playerA] == matchId, "rejoined the wrong match")
+
+	match:close()
+	assert(waitUntil(function()
+		return not lobby.api.canRejoin(playerA)
+	end, 10), "could rejoin a closed match")
+	lobby.stop()
+	arena.stop()
+end
+
+function Tests.rejoinTimeHoldsTheSlot()
+	local lobby, arena = fakeServer(), fakeServer()
+	local player = fakePlayer()
+	local userId = tostring(player.UserId)
+	assert(lobby.api.startMatch({ { player } }, { placeId = PLACE_ID, rejoinTime = 60 }))
+	arena.Match._findMatchId = function()
+		return lobby.matchIdByPlayer[player]
+	end
+	local match = arena.api.getMatch(player)
+	-- pretend they played for a while and just left
+	match._isRefillOpen = true
+	match._record.roster[userId].addedAt -= 500
+	arena.MatchStore.saveRecord(match._record)
+	match._lastSeenByUserId[userId] = os.time() - 5
+	match:_syncRefill()
+	assert(match:getTeam(player) == 1, "slot was given away too early")
+	match._lastSeenByUserId[userId] = os.time() - 61
+	match:_syncRefill()
+	assert(match:getTeam(player) == nil, "slot was never freed")
+	match:close()
+	lobby.stop()
+	arena.stop()
 end
 
 return function(): { string }
